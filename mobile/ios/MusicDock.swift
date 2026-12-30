@@ -239,7 +239,7 @@ struct Home: View {
     private var browser: some View {
         let tracks = shown
         return VStack(alignment:.leading,spacing:12) {
-            Text(["","搜索音乐","本地曲库","下载队列","今日推荐"][p.tab]).font(.title2.bold())
+            Text(["","搜索音乐","本地曲库","下载队列",["今日推荐","抖音热歌","汽水热门","热歌榜"][p.feedCategory]][p.tab]).font(.title2.bold())
             if p.tab == 1 {
                 HStack {
                     Image(systemName:"magnifyingglass").foregroundColor(.ice)
@@ -258,13 +258,22 @@ struct Home: View {
                 TextField("筛选曲库",text:$filter).focused($keyboard).padding(12).glass(16)
             }
             if p.tab == 4 {
-                HStack {
-                    Text("汽水推荐 · 酷我热歌，点歌直接听").font(.subheadline).foregroundColor(.secondary)
+                HStack(spacing:8) {
+                    ForEach(Array(["推荐","抖音热歌","汽水热门","热歌榜"].enumerated()),id:\.offset) { i,name in
+                        Button(name) { p.loadFeed(i) }
+                            .font(.subheadline.bold())
+                            .foregroundColor(p.feedCategory == i ? .ink : .secondary)
+                            .padding(.horizontal,14).frame(height:36)
+                            .background(p.feedCategory == i ? Color.gold : Color.clear,in:Capsule())
+                            .overlay(Capsule().stroke(Color.secondary.opacity(0.35)))
+                    }
                     Spacer()
                     Button { p.loadRecommend(force:true) } label: {
-                        Label("刷新",systemImage:"arrow.clockwise")
+                        Image(systemName:"arrow.clockwise")
                     }.foregroundColor(.gold)
                 }
+                Text(["汽水推荐 · 酷我热歌，点歌直接听","QQ 抖音热歌榜 · 酷我短视频榜","汽水音乐热门推荐，点歌直接听","酷我热歌榜 · 网易云热歌榜"][p.feedCategory])
+                    .font(.subheadline).foregroundColor(.secondary)
             }
             HStack {
                 if p.tab == 1 && !p.results.isEmpty && !batch {
@@ -354,7 +363,7 @@ struct Home: View {
                 Button("搜索音源") { panel = .sources }
                 NavigationLink { Accounts() } label: { Label("账号与登录",systemImage:"person.crop.circle") }
                 NavigationLink { SodaLoginView(p:p) } label: { Label(SodaSession.loggedIn ? "汽水音乐（已登录）" : "汽水音乐扫码登录",systemImage:"qrcode") }
-                Text("音乐坞 2.1.3\n示例曲目首次播放从项目仓库读取。导入和下载的歌曲仅保存在应用内，卸载前请先导出。仅保存有权下载的内容。5sing 使用 HTTP，可在音源设置关闭。").font(.footnote).foregroundColor(.secondary)
+                Text("音乐坞 2.1.4\n示例曲目首次播放从项目仓库读取。导入和下载的歌曲仅保存在应用内，卸载前请先导出。仅保存有权下载的内容。5sing 使用 HTTP，可在音源设置关闭。").font(.footnote).foregroundColor(.secondary)
             }
         case .sources:
             List {

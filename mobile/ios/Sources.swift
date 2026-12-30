@@ -484,7 +484,7 @@ enum API {
             return item
         }
     }
-    static func sodaRecommend() async throws -> [Track] {
+    static func sodaRecommend(limit: Int = 40) async throws -> [Track] {
         let data = try await sodaPost("/luna/discover/mix", ["count": 8])
         var ids: [String] = []
         for block in data.rows("inner_block") {
@@ -496,19 +496,19 @@ enum API {
         }
         guard !ids.isEmpty else { throw URLError(.badServerResponse) }
         var lists: [[Track]] = []
-        for id in ids.prefix(4) {
-            if let tracks = try? await sodaPlaylistTracks(id), !tracks.isEmpty { lists.append(tracks) }
+        for id in ids.prefix(limit > 40 ? 6 : 4) {
+            if let tracks = try? await sodaPlaylistTracks(id, count: limit > 40 ? 40 : 30), !tracks.isEmpty { lists.append(tracks) }
         }
         guard !lists.isEmpty else { throw URLError(.badServerResponse) }
         var out: [Track] = [], seen = Set<String>()
         for i in 0..<(lists.map(\.count).max() ?? 0) {
             for list in lists where list.indices.contains(i) && seen.insert(list[i].id).inserted { out.append(list[i]) }
-            if out.count >= 40 { break }
+            if out.count >= limit { break }
         }
-        return Array(out.prefix(40))
+        return Array(out.prefix(limit))
     }
-    static func kuwoChart() async throws -> [Track] {
-        let data = try await get("https://m.kuwo.cn/newh5app/wapi/api/www/bang/bang/musicList?bangId=16&pn=1&rn=40")
+    static func kuwoChart(_ bangId: Int = 16) async throws -> [Track] {
+        let data = try await get("https://m.kuwo.cn/newh5app/wapi/api/www/bang/bang/musicList?bangId=\(bangId)&pn=1&rn=40")
         let tracks = parse(1, data.obj("data").rows("musicList"), false)
         guard !tracks.isEmpty else { throw URLError(.badServerResponse) }
         return tracks
@@ -530,6 +530,52 @@ enum API {
             if a.indices.contains(i), seen.insert(a[i].id).inserted { out.append(a[i]) }
         }
         return out
+    }
+    static func qqChart(_ topId: Int) async throws -> [Track] {
+        let data = try await get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?tpl=3&page=detail&topid=\(topId)&type=top&song_begin=0&song_num=70&format=json&platform=yqq.json&needNewCode=0")
+        let tracks = parse(9, data.rows("songlist").map { $0.obj("data") }, false)
+        guard !tracks.isEmpty else { throw URLError(.badServerResponse) }
+        return tracks
+    }
+    static func neteasePlaylist(_ id: Int) async throws -> [Track] {
+        let data = try await get(net + "playlist/detail?id=\(id)")
+        let tracks = parse(0, data.obj("result").rows("tracks"), false)
+        guard !tracks.isEmpty else { throw URLError(.badServerResponse) }
+        return tracks
+    }
+    static func interleave(_ lists: [[Track]], limit: Int) -> [Track] {
+        var out: [Track] = [], seen = Set<String>()
+        for i in 0..<(lists.map(\.count).max() ?? 0) {
+            for list in lists where list.indices.contains(i) && seen.insert(list[i].id).inserted { out.append(list[i]) }
+            if out.count >= limit { break }
+        }
+        return Array(out.prefix(limit))
+    }
+    // 抖音热歌：QQ 抖音热歌榜（周更）+ 酷我短视频榜（日更），任一失败用另一个
+    static func douyinHot() async throws -> [Track] {
+        var lists: [[Track]] = []
+        if let qq = try? await qqChart(60) { lists.append(qq) }
+        if let kw = try? await kuwoChart(158) { lists.append(kw) }
+        guard !lists.isEmpty else { throw URLError(.cannotConnectToHost) }
+        return interleave(lists, limit: 70)
+    }
+    // 汽水热门：汽水（抖音同源）推荐歌单曲目
+    static func sodaHot() async throws -> [Track] { try await sodaRecommend(limit: 70) }
+    // 热歌榜：酷我热歌榜 + 网易云热歌榜
+    static func hotChart() async throws -> [Track] {
+        var lists: [[Track]] = []
+        if let kw = try? await kuwoChart(16) { lists.append(kw) }
+        if let ne = try? await neteasePlaylist(3778678) { lists.append(ne) }
+        guard !lists.isEmpty else { throw URLError(.cannotConnectToHost) }
+        return interleave(lists, limit: 70)
+    }
+    static func feed(_ category: Int) async throws -> [Track] {
+        switch category {
+        case 1: return try await douyinHot()
+        case 2: return try await sodaHot()
+        case 3: return try await hotChart()
+        default: return try await recommend()
+        }
     }
     static func sodaDetail(_ id: String) async throws -> Object {
         if SodaSession.loggedIn,

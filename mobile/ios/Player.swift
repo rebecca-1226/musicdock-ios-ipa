@@ -9,6 +9,8 @@ final class Player: ObservableObject {
     @Published var recommend = [Track]()
     @Published var recommendLoading = false
     @Published var recommendError = false
+    @Published var feedCategory = 0
+    private var feedCache = [Int:[Track]]()
     @Published var library = Library.load()
     @Published var jobs = [Job]()
     @Published var pending = 0
@@ -84,12 +86,23 @@ final class Player: ObservableObject {
     }
     func saved(_ t: Track) -> Track? { library.first { $0.id == t.id } }
 
-    func loadRecommend(force: Bool = false) {
-        guard force || recommend.isEmpty, !recommendLoading else { return }
+    func loadRecommend(force: Bool = false) { loadFeed(feedCategory, force: force) }
+    func loadFeed(_ category: Int, force: Bool = false) {
+        feedCategory = category
+        if !force, let cached = feedCache[category], !cached.isEmpty {
+            recommend = cached; recommendError = false; return
+        }
+        guard !recommendLoading else { return }
         recommendLoading = true; recommendError = false
+        if force || feedCache[category] == nil { recommend = feedCache[category] ?? [] }
         Task {
-            do { recommend = try await API.recommend() }
-            catch { if recommend.isEmpty { recommendError = true } }
+            do {
+                let tracks = try await API.feed(category)
+                feedCache[category] = tracks
+                if feedCategory == category { recommend = tracks }
+            } catch {
+                if feedCategory == category && recommend.isEmpty { recommendError = true }
+            }
             recommendLoading = false
         }
     }
