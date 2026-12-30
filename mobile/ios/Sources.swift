@@ -38,7 +38,7 @@ func encoded(_ text: String) -> String {
 }
 
 struct Track: Identifiable, Codable, Hashable {
-    static let names = ["网易云","酷我","5sing","Audius","ccMixter","维基共享","Jamendo","FMA","互联网档案馆","QQ 音乐","本地","示例"]
+    static let names = ["网易云","酷我","5sing","Audius","ccMixter","维基共享","Jamendo","FMA","互联网档案馆","QQ 音乐","本地","示例","汽水音乐"]
     let source: Int
     let sid: String
     var title: String
@@ -333,9 +333,126 @@ enum API {
                 let root = (obj["sip"] as? [String])?.first ?? ""
                 if !path.isEmpty { return try url(path.hasPrefix("http") ? path : root+path) }
             }
+        case 12: return try await sodaStream(t.sid, high)
         default: return try url(t.link)
         }
         throw URLError(.resourceUnavailable)
+    }
+
+
+    static func sodaPost(_ path: String, _ body: Object) async throws -> Object {
+        var r = URLRequest(url: URL(string: "https://beta-luna.douyin.com" + path)!)
+        r.httpMethod = "POST"
+        r.setValue("Luna/19.1.0 Android", forHTTPHeaderField: "User-Agent")
+        r.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await session.data(for: r)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 4*1024*1024,
+              let obj = try json(data) as? Object else { throw URLError(.badServerResponse) }
+        return obj
+    }
+    static func sodaImage(_ value: Any?) -> String {
+        if let text = value as? String { return text.hasPrefix("https://") ? text : "" }
+        guard let obj = value as? Object else { return "" }
+        let base = (obj["urls"] as? [String])?.first(where: { $0.hasPrefix("https://") }) ?? obj.str("url")
+        guard base.hasPrefix("https://") else { return "" }
+        let uri = obj.str("uri")
+        var url = uri.isEmpty || base.contains(uri) ? base : base + (base.hasSuffix("/") ? "" : "/") + uri
+        let template = obj.str("template_prefix")
+        if !template.isEmpty && !url.contains("~") { url += "~" + template + "-resize:240:240.png" }
+        return url
+    }
+    static func sodaTrack(_ t: Object) -> Track? {
+        let id = t.str("id")
+        guard !id.isEmpty, id.allSatisfy({ $0.isNumber }) else { return nil }
+        let album = t.obj("album")
+        let cover = sodaImage(album["url_cover"] ?? album["cover_url"])
+        let artist = t.rows("artists").map { $0.str("name", "simple_display_name") }.filter { !$0.isEmpty }.joined(separator: " / ")
+        return Track(source: 12, sid: id, title: clean(t.str("name").isEmpty ? "未知曲目" : t.str("name")),
+                     artist: clean(artist.isEmpty ? "汽水音乐" : artist),
+                     duration: (Int(t.str("duration", "duration_ms")) ?? 0) / 1000, cover: cover, format: "AAC")
+    }
+    static func sodaPlaylistTracks(_ id: String, count: Int = 30) async throws -> [Track] {
+        let data = try await sodaPost("/luna/playlist/detail", ["playlist_id": id, "count": count])
+        var seen = Set<String>()
+        return data.rows("media_resources").compactMap { resource in
+            let entity = resource.obj("entity")
+            let track = entity.obj("track_wrapper").obj("track").isEmpty ? entity.obj("track") : entity.obj("track_wrapper").obj("track")
+            guard let item = sodaTrack(track.isEmpty ? resource.obj("track") : track), seen.insert(item.id).inserted else { return nil }
+            return item
+        }
+    }
+    static func sodaRecommend() async throws -> [Track] {
+        let data = try await sodaPost("/luna/discover/mix", ["count": 8])
+        var ids: [String] = []
+        for block in data.rows("inner_block") {
+            for resource in block.rows("resources") {
+                let playlist = resource.obj("entity").obj("playlist").isEmpty ? resource.obj("playlist") : resource.obj("entity").obj("playlist")
+                let id = playlist.str("id")
+                if !id.isEmpty && !ids.contains(id) { ids.append(id) }
+            }
+        }
+        guard !ids.isEmpty else { throw URLError(.badServerResponse) }
+        var lists: [[Track]] = []
+        for id in ids.prefix(4) {
+            if let tracks = try? await sodaPlaylistTracks(id), !tracks.isEmpty { lists.append(tracks) }
+        }
+        guard !lists.isEmpty else { throw URLError(.badServerResponse) }
+        var out: [Track] = [], seen = Set<String>()
+        for i in 0..<(lists.map(\.count).max() ?? 0) {
+            for list in lists where list.indices.contains(i) && seen.insert(list[i].id).inserted { out.append(list[i]) }
+            if out.count >= 40 { break }
+        }
+        return Array(out.prefix(40))
+    }
+    static func kuwoChart() async throws -> [Track] {
+        let data = try await get("https://m.kuwo.cn/newh5app/wapi/api/www/bang/bang/musicList?bangId=16&pn=1&rn=40")
+        let tracks = parse(1, data.obj("data").rows("musicList"), false)
+        guard !tracks.isEmpty else { throw URLError(.badServerResponse) }
+        return tracks
+    }
+    static func recommend() async throws -> [Track] {
+        let sodaOn = UserDefaults.standard.object(forKey: "sodaOn") as? Bool ?? true
+        var a: [Track] = [], b: [Track] = []
+        await withTaskGroup(of: (Int, [Track]).self) { group in
+            group.addTask { (0, (try? await kuwoChart()) ?? []) }
+            if sodaOn { group.addTask { (1, (try? await sodaRecommend()) ?? []) } }
+            for await (kind, tracks) in group {
+                if kind == 0 { a = tracks } else { b = tracks }
+            }
+        }
+        guard !a.isEmpty || !b.isEmpty else { throw URLError(.cannotConnectToHost) }
+        var out: [Track] = [], seen = Set<String>()
+        for i in 0..<max(a.count, b.count) {
+            if b.indices.contains(i), seen.insert(b[i].id).inserted { out.append(b[i]) }
+            if a.indices.contains(i), seen.insert(a[i].id).inserted { out.append(a[i]) }
+        }
+        return out
+    }
+    static func sodaDetail(_ id: String) async throws -> Object {
+        if SodaSession.loggedIn,
+           let obj = try? await SodaSession.account("/luna/track", "aid=386088&track_id=\(id)&media_type=track&device_platform=web"),
+           obj.obj("track").str("id") == id {
+            return obj
+        }
+        return try await get("https://beta-luna.douyin.com/luna/h5/seo_track?track_id=\(id)&device_platform=web")
+    }
+    static func sodaStream(_ id: String, _ high: Bool) async throws -> URL {
+        let data = try await sodaDetail(id)
+        guard let modelText = data.obj("track_player").str("video_model").isEmpty ? nil : data.obj("track_player").str("video_model"),
+              let model = try json(Data(modelText.utf8)) as? Object else { throw URLError(.badServerResponse) }
+        let full = Int(data.obj("track").str("duration")) ?? Int(data.obj("seo_track").obj("track").str("duration")) ?? 0
+        let available = (Double(model.str("video_duration")) ?? 0) * 1000
+        if full > 0 && available + 2000 < Double(full) { throw URLError(.resourceUnavailable) }
+        let rawList = model["video_list"]
+        let variants: [Object] = (rawList as? [Object]) ?? ((rawList as? Object)?.values.compactMap { $0 as? Object } ?? [])
+        let usable = variants.filter { v in
+            let meta = v.obj("video_meta")
+            return meta.str("codec_type") == "aac" && v.str("main_url").contains(".douyinvod.com/")
+                && v.obj("encrypt_info").str("encrypt") != "1" && (v.obj("encrypt_info")["encrypt"] as? Bool) != true
+        }.sorted { (Int($0.obj("video_meta").str("bitrate")) ?? 0) < (Int($1.obj("video_meta").str("bitrate")) ?? 0) }
+        guard let selected = high ? usable.last : usable.first else { throw URLError(.resourceUnavailable) }
+        return try url(selected.str("main_url"))
     }
 
     static func lyrics(_ t: Track) async throws -> String {
@@ -350,6 +467,17 @@ enum API {
             }.joined(separator:"\n")
         case 2: return try await get(five+"newget"+fiveQuery(t)).obj("data").str("dynamicWords")
         case 9: return try await get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(id)&format=json&nobase64=1&g_tk=5381").str("lyric")
+        case 12:
+            let content = try await sodaDetail(id).obj("lyric").str("content")
+            return content.components(separatedBy: "\n").compactMap { raw -> String? in
+                guard raw.hasPrefix("["), let close = raw.firstIndex(of: "]") else { return nil }
+                let head = raw[raw.index(after: raw.startIndex)..<close].split(separator: ",")
+                guard let start = Int(head.first ?? "") else { return nil }
+                let text = String(raw[raw.index(after: close)...])
+                    .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                if text.isEmpty { return nil }
+                return String(format: "[%02d:%05.2f]", start / 60000, Double(start % 60000) / 1000) + text
+            }.joined(separator: "\n")
         case 11:
             if let u = Bundle.main.url(forResource:"tide",withExtension:"lrc") { return try String(contentsOf:u,encoding:.utf8) }
             return ""

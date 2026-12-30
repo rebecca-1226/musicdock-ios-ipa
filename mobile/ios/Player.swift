@@ -4,8 +4,11 @@ import MediaPlayer
 
 @MainActor
 final class Player: ObservableObject {
-    @Published var tab = 0
+    @Published var tab = 4
     @Published var results = [Track]()
+    @Published var recommend = [Track]()
+    @Published var recommendLoading = false
+    @Published var recommendError = false
     @Published var library = Library.load()
     @Published var jobs = [Job]()
     @Published var pending = 0
@@ -81,6 +84,15 @@ final class Player: ObservableObject {
     }
     func saved(_ t: Track) -> Track? { library.first { $0.id == t.id } }
 
+    func loadRecommend(force: Bool = false) {
+        guard force || recommend.isEmpty, !recommendLoading else { return }
+        recommendLoading = true; recommendError = false
+        Task {
+            do { recommend = try await API.recommend() }
+            catch { if recommend.isEmpty { recommendError = true } }
+            recommendLoading = false
+        }
+    }
     func search(_ text: String, mask: Int) {
         let word = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !word.isEmpty else { message = "请输入歌曲、歌手或公开歌单链接"; return }

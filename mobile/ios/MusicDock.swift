@@ -58,6 +58,7 @@ struct Home: View {
     @AppStorage("sources") private var sources = 255
     @AppStorage("motion") private var motion = true
     @AppStorage("lossless") private var high = true
+    @AppStorage("sodaOn") private var sodaOn = true
     @State private var query = ""
     @State private var link = ""
     @State private var filter = ""
@@ -73,6 +74,7 @@ struct Home: View {
 
     private var shown: [Track] {
         if p.tab == 1 { return sourceFilter < 0 ? p.results : p.results.filter { $0.source == sourceFilter } }
+        if p.tab == 4 { return p.recommend }
         if p.tab == 2 { return p.library.filter { filter.isEmpty || ($0.title+" "+$0.artist).localizedCaseInsensitiveContains(filter) } }
         return p.jobs.map(\.item)
     }
@@ -116,6 +118,7 @@ struct Home: View {
         }
         .foregroundColor(.white)
         .background(Color.ink.ignoresSafeArea())
+        .task { p.loadRecommend() }
         .buttonStyle(.plain)
         .sheet(item:$panel) { page in
             NavigationStack {
@@ -157,11 +160,11 @@ struct Home: View {
     }
     private var bottom: some View {
         HStack(spacing:0) {
-            ForEach(0..<3,id:\.self) { i in
-                Button { change(i) } label: {
-                    HStack(spacing:6) {
-                        Image(systemName:["waveform","magnifyingglass","music.note.list"][i]).foregroundColor(p.tab == i ? .gold : .secondary)
-                        Text(["正在播放","搜索","曲库"][i]).lineLimit(1).minimumScaleFactor(0.75)
+            ForEach([4,0,1,2],id:\.self) { i in
+                Button { change(i); if i == 4 { p.loadRecommend() } } label: {
+                    HStack(spacing:4) {
+                        Image(systemName:["waveform","magnifyingglass","music.note.list","","sparkles"][i]).foregroundColor(p.tab == i ? .gold : .secondary)
+                        Text(["正在播放","搜索","曲库","","推荐"][i]).lineLimit(1).minimumScaleFactor(0.7)
                     }
                     .font(.subheadline.bold()).frame(maxWidth:.infinity,minHeight:44)
                     .background(p.tab == i ? Color.white.opacity(0.15) : .clear,in:Capsule()).contentShape(Capsule())
@@ -236,7 +239,7 @@ struct Home: View {
     private var browser: some View {
         let tracks = shown
         return VStack(alignment:.leading,spacing:12) {
-            Text(["","搜索音乐","本地曲库","下载队列"][p.tab]).font(.title2.bold())
+            Text(["","搜索音乐","本地曲库","下载队列","今日推荐"][p.tab]).font(.title2.bold())
             if p.tab == 1 {
                 HStack {
                     Image(systemName:"magnifyingglass").foregroundColor(.ice)
@@ -253,6 +256,15 @@ struct Home: View {
             }
             if p.tab == 2 {
                 TextField("筛选曲库",text:$filter).focused($keyboard).padding(12).glass(16)
+            }
+            if p.tab == 4 {
+                HStack {
+                    Text("汽水推荐 · 酷我热歌，点歌直接听").font(.subheadline).foregroundColor(.secondary)
+                    Spacer()
+                    Button { p.loadRecommend(force:true) } label: {
+                        Label("刷新",systemImage:"arrow.clockwise")
+                    }.foregroundColor(.gold)
+                }
             }
             HStack {
                 if p.tab == 1 && !p.results.isEmpty && !batch {
@@ -277,6 +289,12 @@ struct Home: View {
             }.font(.subheadline.bold()).foregroundColor(.gold).frame(minHeight:34)
             ScrollView {
                 LazyVStack(spacing:0) {
+                    if p.tab == 4 && tracks.isEmpty && !p.recommendLoading {
+                        VStack(spacing:12) {
+                            Text(p.recommendError ? "推荐加载失败" : "暂无推荐").foregroundColor(.secondary)
+                            Button("重新加载") { p.loadRecommend(force:true) }.foregroundColor(.gold)
+                        }.padding(.top,60)
+                    }
                     ForEach(tracks.indices,id:\.self) { i in
                         let t = tracks[i]
                         trackRow(t,i,tracks).id(t.id)
@@ -284,9 +302,15 @@ struct Home: View {
                     }
                 }
             }.scrollDismissesKeyboard(.interactively)
+            .refreshable { if p.tab == 4 { p.loadRecommend(force:true) } }
         }.padding(.horizontal,16).padding(.top,8).frame(maxHeight:.infinity,alignment:.top)
     }
     private func summary(_ count: Int) -> String {
+        if p.tab == 4 {
+            if p.recommendLoading && count == 0 { return "正在加载推荐…" }
+            if p.recommendError { return "推荐加载失败，下拉或点刷新重试" }
+            return "\(count) 首 · 下拉刷新"
+        }
         if p.tab == 3 { return "\(count) 个任务" }
         if p.tab == 2 { return "\(count) 首 · 离线可听" }
         if batch { return "已选 \(selected.count) 首" }
@@ -329,14 +353,18 @@ struct Home: View {
                 Toggle("无损优先",isOn:$high)
                 Button("搜索音源") { panel = .sources }
                 NavigationLink { Accounts() } label: { Label("账号与登录",systemImage:"person.crop.circle") }
-                Text("音乐坞 2.1.1\n示例曲目首次播放从项目仓库读取。导入和下载的歌曲仅保存在应用内，卸载前请先导出。仅保存有权下载的内容。5sing 使用 HTTP，可在音源设置关闭。").font(.footnote).foregroundColor(.secondary)
+                NavigationLink { SodaLoginView(p:p) } label: { Label(SodaSession.loggedIn ? "汽水音乐（已登录）" : "汽水音乐扫码登录",systemImage:"qrcode") }
+                Text("音乐坞 2.1.2\n示例曲目首次播放从项目仓库读取。导入和下载的歌曲仅保存在应用内，卸载前请先导出。仅保存有权下载的内容。5sing 使用 HTTP，可在音源设置关闭。").font(.footnote).foregroundColor(.secondary)
             }
         case .sources:
-            List(0..<9,id:\.self) { i in
+            List {
+                Toggle("汽水音乐（推荐页）",isOn:$sodaOn)
+                ForEach(0..<9,id:\.self) { i in
                 Toggle(Track.names[i],isOn:Binding(get:{ sources & (1<<i) != 0 },set:{ on in
                     let next = on ? sources | (1<<i) : sources & ~(1<<i)
                     if next != 0 { sources = next }
                 }))
+                }
             }
         case .lyrics:
             List(p.verses) { line in
