@@ -1,0 +1,43 @@
+name: Build unsigned IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned device app
+        run: |
+          xcodebuild -project mobile/ios/MusicDock.xcodeproj -scheme MusicDock \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" build
+      - name: Package IPA
+        run: |
+          app=build/DerivedData/Build/Products/Release-iphoneos/MusicDock.app
+          test -f "$app/MusicDock"
+          mkdir -p Payload dist
+          cp -R "$app" Payload/
+          zip -qry dist/MusicDock.ipa Payload
+          ls -lh dist/MusicDock.ipa
+          unzip -l dist/MusicDock.ipa | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MusicDock-unsigned-ipa
+          path: dist/MusicDock.ipa
+      - name: Commit IPA back for download
+        if: github.event_name == 'push'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ipa-output
+          git rm -rf . >/dev/null 2>&1 || true
+          cp dist/MusicDock.ipa MusicDock.ipa
+          git add MusicDock.ipa
+          git commit -m "MusicDock unsigned IPA build ${{ github.sha }}"
+          git push -f origin ipa-output
