@@ -299,22 +299,28 @@ enum API {
         let parts = t.sid.components(separatedBy: ":")
         return "?songid="+encoded(parts[0])+"&songtype="+encoded(parts.last ?? "yc")
     }
-    static func resolve(_ t: Track, _ high: Bool) async throws -> URL {
+    static func resolveOriginal(_ t: Track, _ high: Bool) async throws -> URL {
         let id = encoded(t.sid)
         switch t.source {
         case 0:
-            for level in high ? ["lossless","exhigh"] : ["exhigh"] {
+            for level in high ? ["lossless","exhigh","standard"] : ["exhigh","standard"] {
                 let body = "ids=%5B\(id)%5D&level=\(level)&encodeType="+(level == "lossless" ? "flac" : "mp3")
                 if let row = try? await get(net+"song/enhance/player/url/v1?"+body,body).rows("data").first,
                    row["freeTrialInfo"] == nil || row["freeTrialInfo"] is NSNull, let target = try? url(row.str("url")) { return target }
                 try Task.checkCancellation()
             }
-            return try url("https://music.163.com/song/media/outer/url?id=\(id).mp3")
+            throw ResolveError("网易云未返回可播放地址（版权/会员限制）")
         case 1:
             for br in high ? ["2000kflac","320kmp3","128kmp3"] : ["320kmp3","128kmp3"] {
-                let d = try await get("https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type=convert_url_with_sign&br=\(br)&rid=\(id)").obj("data")
-                if (d.str("rid").isEmpty || d.str("rid") == t.sid), let target = try? url(d.str("url")) { return target }
+                guard let d = try? await get("https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type=convert_url_with_sign&br=\(br)&rid=\(id)").obj("data") else { continue }
+                let dur = Int(d.str("duration")) ?? 0
+                // mobi 对付费曲返回 11 秒预览且 rid 不匹配，必须拒绝
+                if d.str("rid") == t.sid, dur == 0 || t.duration == 0 || dur >= t.duration * 4 / 5,
+                   let target = try? url(d.str("url")), (try? await probe(target, t.duration)) != nil { return target }
             }
+            let anti = try url("https://antiserver.kuwo.cn/anti.s?format=mp3&rid=\(id)&type=convert_url&response=res")
+            try await probe(anti, t.duration)
+            return anti
         case 2: return try await url(get(five+"getSongUrl"+fiveQuery(t)).obj("data").str("squrl","squrl_backup","hqurl","hqurl_backup","lqurl"))
         case 6:
             let d = try await array(jam+"tracks?id%5B%5D="+id).first ?? [:]
@@ -324,8 +330,8 @@ enum API {
             let rows = try await fma(bytes(t.link))
             if let row = rows.first(where: { $0.str("id") == t.sid }) { return try url(row.str("fileUrl")) }
         case 9:
-            for prefix in ["M800","M500"] {
-                let param: Object = ["guid":"10000","songmid":[t.sid],"songtype":[0],"uin":"0","loginflag":1,"platform":"20","filename":[prefix+t.sid+t.sid+".mp3"]]
+            for prefix in ["M800","M500","C400"] {
+                let param: Object = ["guid":"10000","songmid":[t.sid],"songtype":[0],"uin":"0","loginflag":1,"platform":"20","filename":[prefix+t.sid+t.sid+(prefix == "C400" ? ".m4a" : ".mp3")]]
                 let req: Object = ["req_0":["module":"vkey.GetVkeyServer","method":"CgiGetVkey","param":param] as Object]
                 let payload = String(decoding: try JSONSerialization.data(withJSONObject:req), as: UTF8.self)
                 let obj = try await get("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data="+encoded(payload)).obj("req_0").obj("data")
@@ -339,6 +345,102 @@ enum API {
         throw URLError(.resourceUnavailable)
     }
 
+
+    struct ResolveError: LocalizedError {
+        let text: String
+        init(_ text: String) { self.text = text }
+        var errorDescription: String? { text }
+    }
+    // Range 探活：拒绝 HTML、拒绝明显短于全曲的预览文件
+    static func probe(_ target: URL, _ expected: Int) async throws {
+        var r = URLRequest(url: target)
+        r.timeoutInterval = 10
+        r.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        r.setValue("AppleCoreMedia/1.0", forHTTPHeaderField: "User-Agent")
+        let (bytes, response) = try await session.bytes(for: r)
+        guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode) else {
+            throw ResolveError("音源返回异常状态")
+        }
+        let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if type.contains("text/html") || type.contains("application/json") {
+            throw ResolveError("音源返回的不是音频")
+        }
+        var total: Int64 = 0
+        if let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let tail = range.split(separator: "/").last, let n = Int64(tail) { total = n }
+        else if http.expectedContentLength > 0 { total = http.expectedContentLength }
+        for try await _ in bytes { break }
+        if expected >= 90 && total > 0 && total < Int64(expected) * 5000 {
+            throw ResolveError("该源只有试听片段")
+        }
+    }
+    static func normalized(_ s: String) -> String {
+        s.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+    static func matchScore(_ want: Track, _ got: Track) -> Int {
+        let wt = normalized(want.title), gt = normalized(got.title)
+        guard !wt.isEmpty, !gt.isEmpty else { return -100 }
+        var score = 0
+        if wt == gt { score += 50 }
+        else if gt.contains(wt) || wt.contains(gt) { score += 30 }
+        else { return -100 }
+        let wa = normalized(want.artist), ga = normalized(got.artist)
+        if !wa.isEmpty && !ga.isEmpty {
+            if wa == ga || ga.contains(wa) || wa.contains(ga) { score += 30 }
+            else if want.artist.split(separator: "/").contains(where: { ga.contains(normalized(String($0))) && normalized(String($0)).count > 1 }) { score += 20 }
+        }
+        if want.duration > 0 && got.duration > 0 {
+            let diff = abs(want.duration - got.duration)
+            if diff <= 5 { score += 20 } else if diff <= 15 { score += 10 } else if diff > 45 { score -= 30 }
+        }
+        for bad in ["伴奏", "片段", "dj", "remix", "翻唱", "cover", "live", "现场", "ktv"] {
+            if gt.contains(bad) && !wt.contains(bad) { score -= 25 }
+        }
+        return score
+    }
+    // 单源失败自动跨源匹配同名歌曲；allowTrial 时汽水试听作为最后兜底（仅播放）
+    static func resolve(_ t: Track, _ high: Bool, allowTrial: Bool = false) async throws -> URL {
+        var reasons: [String] = []
+        do {
+            let target = try await resolveOriginal(t, high)
+            if t.source != 10 && t.source != 11 { try await probe(target, t.duration) }
+            return target
+        } catch {
+            reasons.append("\(t.label)：\((error as? ResolveError)?.text ?? "取流失败")")
+        }
+        if t.source != 10 && t.source != 11 {
+            let keyword = t.title + " " + (t.artist.split(separator: "/").first.map(String.init) ?? "")
+            for src in [1, 2, 0, 3] where src != t.source {
+                guard let found = try? await search(src, src == 2 ? t.title : keyword, high) else { continue }
+                let candidates = found.map { ($0, matchScore(t, $0)) }
+                    .filter { $0.1 >= 40 }.sorted { $0.1 > $1.1 }.prefix(4)
+                for (candidate, _) in candidates {
+                    do {
+                        let target = try await resolveOriginal(candidate, high)
+                        try await probe(target, t.duration > 0 ? t.duration : candidate.duration)
+                        return target
+                    } catch { continue }
+                }
+                if !candidates.isEmpty { reasons.append("\(Track.names[src])：匹配到但无法播放") }
+            }
+        }
+        if allowTrial && t.source == 12 {
+            // 最后兜底：播汽水 60 秒试听也比直接报错强
+            if let target = try? await sodaTrialStream(t.sid) { return target }
+        }
+        throw ResolveError("各音源都播不了（" + reasons.joined(separator: "；") + "），可换一首或稍后再试")
+    }
+    static func sodaTrialStream(_ id: String) async throws -> URL {
+        let data = try await sodaDetail(id)
+        guard let modelText = data.obj("track_player").str("video_model").isEmpty ? nil : data.obj("track_player").str("video_model"),
+              let model = try json(Data(modelText.utf8)) as? Object else { throw URLError(.badServerResponse) }
+        let rawList = model["video_list"]
+        let variants: [Object] = (rawList as? [Object]) ?? ((rawList as? Object)?.values.compactMap { $0 as? Object } ?? [])
+        guard let v = variants.first(where: { $0.obj("video_meta").str("codec_type") == "aac" && $0.str("main_url").contains(".douyinvod.com/") }) else {
+            throw URLError(.resourceUnavailable)
+        }
+        return try url(v.str("main_url"))
+    }
 
     static func sodaPost(_ path: String, _ body: Object) async throws -> Object {
         var r = URLRequest(url: URL(string: "https://beta-luna.douyin.com" + path)!)
@@ -443,7 +545,7 @@ enum API {
               let model = try json(Data(modelText.utf8)) as? Object else { throw URLError(.badServerResponse) }
         let full = Int(data.obj("track").str("duration")) ?? Int(data.obj("seo_track").obj("track").str("duration")) ?? 0
         let available = (Double(model.str("video_duration")) ?? 0) * 1000
-        if full > 0 && available + 2000 < Double(full) { throw URLError(.resourceUnavailable) }
+        if full > 0 && available + 2000 < Double(full) { throw ResolveError("汽水仅提供试听片段") }
         let rawList = model["video_list"]
         let variants: [Object] = (rawList as? [Object]) ?? ((rawList as? Object)?.values.compactMap { $0 as? Object } ?? [])
         let usable = variants.filter { v in
@@ -451,7 +553,7 @@ enum API {
             return meta.str("codec_type") == "aac" && v.str("main_url").contains(".douyinvod.com/")
                 && v.obj("encrypt_info").str("encrypt") != "1" && (v.obj("encrypt_info")["encrypt"] as? Bool) != true
         }.sorted { (Int($0.obj("video_meta").str("bitrate")) ?? 0) < (Int($1.obj("video_meta").str("bitrate")) ?? 0) }
-        guard let selected = high ? usable.last : usable.first else { throw URLError(.resourceUnavailable) }
+        guard let selected = high ? usable.last : usable.first else { throw ResolveError("汽水无可用整曲流（可能为会员加密）") }
         return try url(selected.str("main_url"))
     }
 

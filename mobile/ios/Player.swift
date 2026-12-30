@@ -223,7 +223,7 @@ final class Player: ObservableObject {
         resolving = Task {
             do {
                 let location: URL
-                if item.file.isEmpty { location = try await API.resolve(item,lossless) }
+                if item.file.isEmpty { location = try await API.resolve(item,lossless,allowTrial:true) }
                 else { location = Library.file(item) }
                 guard !Task.isCancelled, ticket == generation else { return }
                 let media = AVPlayerItem(url:location)
@@ -247,12 +247,12 @@ final class Player: ObservableObject {
                     }
                 }
                 audio.replaceCurrentItem(with:media)
-            } catch { failed(ticket) }
+            } catch { failed(ticket, (error as? API.ResolveError)?.text) }
         }
     }
-    private func failed(_ ticket: Int) {
+    private func failed(_ ticket: Int, _ reason: String? = nil) {
         guard generation == ticket else { return }
-        reset(); message = "暂时无法播放，请检查网络或更换音源"
+        reset(); message = reason ?? "播放中断，请检查网络后重试"
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
     func step(_ delta: Int) {
